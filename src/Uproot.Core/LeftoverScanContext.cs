@@ -14,7 +14,10 @@ public sealed record ProfileScope
     /// <summary>Folders programs keep their own things in: AppData\Roaming, Local, LocalLow, Local\Programs.</summary>
     public IReadOnlyList<string> DataFolders { get; init; } = [];
 
-    /// <summary>Start menu and desktop folders, searched for shortcuts.</summary>
+    /// <summary>Start menu Programs folders, searched for shortcuts and for folders named after the program.</summary>
+    public IReadOnlyList<string> StartMenuFolders { get; init; } = [];
+
+    /// <summary>Desktop and Quick Launch folders, searched for shortcuts only (never for folders by name).</summary>
     public IReadOnlyList<string> ShortcutFolders { get; init; } = [];
 
     /// <summary>Temp folders, searched only in Expert mode.</summary>
@@ -99,7 +102,8 @@ public sealed record LeftoverScanContext
                 Path.Combine(programFiles, "Common Files"), Path.Combine(programFilesX86, "Common Files"),
                 programData
             ],
-            ShortcutFolders = [Folder(Environment.SpecialFolder.CommonPrograms), Folder(Environment.SpecialFolder.CommonDesktopDirectory)],
+            StartMenuFolders = [Folder(Environment.SpecialFolder.CommonPrograms)],
+            ShortcutFolders = [Folder(Environment.SpecialFolder.CommonDesktopDirectory)],
             TempFolders = [Path.Combine(Folder(Environment.SpecialFolder.Windows), "Temp")],
             SoftwareKeys = [RegistryLocation.Machine("SOFTWARE"), RegistryLocation.Machine(@"SOFTWARE\WOW6432Node")],
             RunKeys =
@@ -197,9 +201,9 @@ public sealed record LeftoverScanContext
                 profile.RoamingAppData, profile.LocalAppData, profile.LocalLowAppData,
                 Path.Combine(profile.LocalAppData, "Programs")
             ],
+            StartMenuFolders = [profile.StartMenuPrograms],
             ShortcutFolders =
             [
-                profile.StartMenuPrograms,
                 ShellFolder(profile, "Desktop") ?? Path.Combine(profile.ProfilePath, "Desktop"),
                 Path.Combine(profile.RoamingAppData, "Microsoft", "Internet Explorer", "Quick Launch")
             ],
