@@ -87,6 +87,22 @@ public sealed class LeftoverScanner(LeftoverScanContext context, LeftoverSafety 
         };
     }
 
+    /// <summary>
+    /// Validates an "Inno Setup: Icon Group" folder name before matching it inside Start Menu Programs.
+    /// Rejects empty values, path separators, and generic names so an installer's Icon Group cannot
+    /// claim standard or unrelated folders.
+    /// </summary>
+    internal static string? ValidIconGroup(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+
+        var trimmed = value.Trim();
+        if (trimmed.IndexOfAny(['\\', '/']) >= 0) return null;
+        if (ProgramNames.IsGeneric(trimmed)) return null;
+
+        return trimmed;
+    }
+
     /// <summary>One scan's state, so the scanner itself stays reusable.</summary>
     private sealed class Run(
         UninstallTarget target, LeftoverScanOptions options, LeftoverScanContext context,
@@ -811,11 +827,11 @@ public sealed class LeftoverScanner(LeftoverScanContext context, LeftoverSafety 
 
         public void Shortcuts()
         {
-            var iconGroup = target.Program.Values.GetValueOrDefault("Inno Setup: Icon Group");
+            var iconGroup = ValidIconGroup(target.Program.Values.GetValueOrDefault("Inno Setup: Icon Group"));
 
             foreach (var scope in context.AllScopes)
             {
-                foreach (var root in scope.ShortcutFolders)
+                foreach (var root in scope.StartMenuFolders.Concat(scope.ShortcutFolders).Distinct(StringComparer.OrdinalIgnoreCase))
                 {
                     if (!Directory.Exists(root)) continue;
                     ct.ThrowIfCancellationRequested();
@@ -852,8 +868,14 @@ public sealed class LeftoverScanner(LeftoverScanContext context, LeftoverSafety 
                             Caution = verdict.Blocked ? null : verdict.Note
                         });
                     }
+                }
 
-                    // Start menu folders named after the program or its publisher.
+                // Start menu folders named after the program or its publisher — never Desktop or Quick Launch.
+                foreach (var root in scope.StartMenuFolders)
+                {
+                    if (!Directory.Exists(root)) continue;
+                    ct.ThrowIfCancellationRequested();
+
                     foreach (var folder in Directories(root))
                     {
                         var name = Path.GetFileName(folder);

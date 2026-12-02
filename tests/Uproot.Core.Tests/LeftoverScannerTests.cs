@@ -94,7 +94,7 @@ public sealed class LeftoverScannerTests : IDisposable
                 Owner = "tester",
                 ProfileRoot = Profile,
                 DataFolders = [Roaming, Local],
-                ShortcutFolders = [StartMenu],
+                StartMenuFolders = [StartMenu],
                 TempFolders = [Temp],
                 SoftwareKeys = [User],
                 RunKeys = [RunKey],
@@ -828,6 +828,50 @@ public sealed class LeftoverScannerTests : IDisposable
         {
             TestRegistryLink.Delete(link);
         }
+    }
+
+    [Fact]
+    public void Built_in_Windows_registry_links_are_allowed_on_read_only_system_keys()
+    {
+        // Machine PATH, Event Log, and service keys live beneath HKLM\SYSTEM\CurrentControlSet.
+        Assert.False(RegistryLinks.HasLink(LeftoverSafety.MachineEnvironmentKey, includeSubtree: false));
+        Assert.False(RegistryLinks.HasLink(RegistryLocation.Machine(@"SYSTEM\CurrentControlSet\Services\EventLog\Application"), includeSubtree: false));
+        Assert.False(RegistryLinks.HasLink(RegistryLocation.Machine(@"SYSTEM\CurrentControlSet\Services\UprootNonExistentTestService"), includeSubtree: false));
+
+        // Per-user COM classes, file associations, and MuiCache live beneath HKCU\Software\Classes.
+        Assert.False(RegistryLinks.HasLink(RegistryLocation.CurrentUser(@"Software\Classes"), includeSubtree: false));
+        Assert.False(RegistryLinks.HasLink(RegistryLocation.CurrentUser(@"Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache"), includeSubtree: false));
+
+        // 32-bit machine classes live beneath HKLM\SOFTWARE\WOW6432Node\Classes.
+        Assert.False(RegistryLinks.HasLink(RegistryLocation.Machine(@"SOFTWARE\WOW6432Node\Classes\CLSID"), includeSubtree: false));
+
+        // Deleting a built-in link itself is still refused when checking its subtree.
+        Assert.True(RegistryLinks.HasLink(RegistryLocation.Machine(@"SYSTEM\CurrentControlSet"), includeSubtree: true));
+    }
+
+    [Fact]
+    public void Desktop_shortcuts_pointing_into_the_program_are_found_while_desktop_folders_are_never_offered()
+    {
+        var desktop = Path.Combine(Profile, "Desktop");
+        Directory.CreateDirectory(desktop);
+        Touch(desktop, "Contoso Widget", "personal.txt");
+
+        var desktopLink = Path.Combine(desktop, "Contoso Widget.lnk");
+        File.WriteAllBytes(desktopLink, UninstallerAnalyzerTests.Shortcut(WidgetExe));
+
+        var baseContext = Context();
+        var context = baseContext with
+        {
+            Profiles =
+            [
+                baseContext.Profiles[0] with { ShortcutFolders = [desktop] }
+            ]
+        };
+
+        var result = new LeftoverScanner(context, Safety()).Scan(Target(), new LeftoverScanOptions { Mode = ScanMode.Moderate });
+
+        Assert.Equal(LeftoverConfidence.Certain, Find(result, desktopLink)?.Confidence);
+        Assert.Null(Find(result, Path.Combine(desktop, "Contoso Widget")));
     }
 
     [Fact]
