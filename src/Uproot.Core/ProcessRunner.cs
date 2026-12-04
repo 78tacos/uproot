@@ -50,10 +50,16 @@ public static class ProcessRunner
         using var process = new Process { StartInfo = psi };
         var stdout = new StringBuilder();
         var stderr = new StringBuilder();
+        var stdoutDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stderrDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         process.OutputDataReceived += (_, e) =>
         {
-            if (e.Data is null) return;
+            if (e.Data is null)
+            {
+                stdoutDone.TrySetResult();
+                return;
+            }
 
             stdout.AppendLine(e.Data);
 
@@ -61,7 +67,16 @@ public static class ProcessRunner
             try { onOutputLine?.Invoke(e.Data); }
             catch (Exception) { }
         };
-        process.ErrorDataReceived += (_, e) => { if (e.Data is not null) stderr.AppendLine(e.Data); };
+        process.ErrorDataReceived += (_, e) =>
+        {
+            if (e.Data is null)
+            {
+                stderrDone.TrySetResult();
+                return;
+            }
+
+            stderr.AppendLine(e.Data);
+        };
 
         if (!process.Start())
             throw new InvalidOperationException($"Failed to start {fileName}.");
@@ -74,11 +89,18 @@ public static class ProcessRunner
 
         try
         {
-            await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+            // WaitForExitAsync returns as soon as the process exits, before async stream-reader
+            // callbacks finish flushing buffered lines and delivering their null EOF sentinels.
+            await Task.WhenAll(
+                process.WaitForExitAsync(timeoutCts.Token),
+                stdoutDone.Task.WaitAsync(timeoutCts.Token),
+                stderrDone.Task.WaitAsync(timeoutCts.Token)).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
             TryKill(process);
+            try { process.CancelOutputRead(); } catch (InvalidOperationException) { }
+            try { process.CancelErrorRead(); } catch (InvalidOperationException) { }
 
             // Distinguish "the caller cancelled" from "the process ran too long".
             cancellationToken.ThrowIfCancellationRequested();

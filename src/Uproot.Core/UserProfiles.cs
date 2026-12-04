@@ -293,23 +293,64 @@ public static class UserProfiles
     public sealed class HiveMounts : IDisposable
     {
         private readonly List<string> _loaded = [];
+        private readonly Func<bool> _isElevated;
+        private readonly Func<string, bool> _enablePrivilege;
+        private readonly Func<string, string, int> _loadKey;
+        private readonly Func<string, int> _unloadKey;
+        private readonly Func<string, bool> _isLoaded;
+        private readonly Action _retryDelay;
+
+        public HiveMounts()
+            : this(
+                ElevationValidation.IsCurrentProcessElevated,
+                EnablePrivilege,
+                (subKey, file) => RegLoadKeyW(HkeyUsers, subKey, file),
+                subKey => RegUnLoadKeyW(HkeyUsers, subKey),
+                IsLoaded,
+                DefaultRetryDelay)
+        {
+        }
+
+        internal HiveMounts(
+            Func<bool> isElevated,
+            Func<string, bool> enablePrivilege,
+            Func<string, string, int> loadKey,
+            Func<string, int> unloadKey,
+            Func<string, bool> isLoaded,
+            Action? retryDelay = null)
+        {
+            _isElevated = isElevated;
+            _enablePrivilege = enablePrivilege;
+            _loadKey = loadKey;
+            _unloadKey = unloadKey;
+            _isLoaded = isLoaded;
+            _retryDelay = retryDelay ?? DefaultRetryDelay;
+        }
 
         public List<UserProfile> Profiles { get; } = [];
 
         public IReadOnlyList<string> Loaded => _loaded;
 
+        private bool EnableHivePrivileges() =>
+            _enablePrivilege("SeBackupPrivilege") && _enablePrivilege("SeRestorePrivilege");
+
         /// <summary>Takes responsibility for unloading a hive something else left mounted.</summary>
         internal void Adopt(string mountName)
         {
-            if (ElevationValidation.IsCurrentProcessElevated() && !_loaded.Contains(mountName, StringComparer.OrdinalIgnoreCase))
-                _loaded.Add(mountName);
+            if (!_isElevated() || _loaded.Contains(mountName, StringComparer.OrdinalIgnoreCase)) return;
+
+            // RegUnLoadKeyW requires both privileges in the process token even when another run
+            // loaded the hive originally.
+            if (!EnableHivePrivileges()) return;
+
+            _loaded.Add(mountName);
         }
 
         internal bool TryLoad(string mountName, string hiveFile)
         {
-            if (!EnablePrivilege("SeBackupPrivilege") || !EnablePrivilege("SeRestorePrivilege")) return false;
+            if (!EnableHivePrivileges()) return false;
 
-            var result = RegLoadKeyW(HkeyUsers, mountName, hiveFile);
+            var result = _loadKey(mountName, hiveFile);
             if (result != 0) return false;
 
             _loaded.Add(mountName);
@@ -318,21 +359,33 @@ public static class UserProfiles
 
         public void Dispose()
         {
-            foreach (var mountName in _loaded)
-            {
-                // Handles into the hive must all be closed before it will unload. Finalisers are
-                // what release any a caller forgot, so give them a chance before retrying.
-                for (var attempt = 0; attempt < 5 && IsLoaded(mountName); attempt++)
-                {
-                    if (RegUnLoadKeyW(HkeyUsers, mountName) == 0) break;
+            if (_loaded.Count == 0) return;
 
-                    GC.Collect();
-                    GC.WaitForPendingFinalizers();
-                    Thread.Sleep(200);
+            // Re-assert both privileges before unloading in case any adopted or previously loaded
+            // hive needs them enabled in the current process token.
+            if (EnableHivePrivileges())
+            {
+                foreach (var mountName in _loaded)
+                {
+                    // Handles into the hive must all be closed before it will unload. Finalisers are
+                    // what release any a caller forgot, so give them a chance before retrying.
+                    for (var attempt = 0; attempt < 5 && _isLoaded(mountName); attempt++)
+                    {
+                        if (_unloadKey(mountName) == 0) break;
+
+                        _retryDelay();
+                    }
                 }
             }
 
             _loaded.Clear();
+        }
+
+        private static void DefaultRetryDelay()
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            Thread.Sleep(200);
         }
     }
 
