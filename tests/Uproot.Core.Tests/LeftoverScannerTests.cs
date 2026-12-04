@@ -743,6 +743,40 @@ public sealed class LeftoverScannerTests : IDisposable
     }
 
     [Fact]
+    public void A_shared_type_library_only_offers_this_programs_version_or_architecture()
+    {
+        // Shared across architectures: win32 belongs to Widget, win64 belongs to another copy.
+        const string sharedArch = "{AAAAAAAA-1111-2222-3333-444444444444}";
+        Key(Classes.Child($@"TypeLib\{sharedArch}\1.0\0\win32")).SetValue("", Path.Combine(InstallFolder, "widget.tlb"));
+        Key(Classes.Child($@"TypeLib\{sharedArch}\1.0\0\win64")).SetValue("", @"C:\Program Files\Other\widget64.tlb");
+        Key(Classes.Child($@"TypeLib\{sharedArch}\1.0\FLAGS")).SetValue("", "0");
+
+        // Shared across versions: 1.0 belongs to Widget, 2.0 belongs to Gadget.
+        const string sharedVersion = "{BBBBBBBB-1111-2222-3333-444444444444}";
+        Key(Classes.Child($@"TypeLib\{sharedVersion}\1.0\0\win32")).SetValue("", Path.Combine(InstallFolder, "widget.tlb"));
+        Key(Classes.Child($@"TypeLib\{sharedVersion}\1.0\HELPDIR")).SetValue("", InstallFolder);
+        Key(Classes.Child($@"TypeLib\{sharedVersion}\2.0\0\win32")).SetValue("", Path.Combine(GadgetFolder, "gadget.tlb"));
+
+        // Exclusive to Widget: whole TypeLib\{GUID} goes.
+        const string exclusive = "{CCCCCCCC-1111-2222-3333-444444444444}";
+        Key(Classes.Child($@"TypeLib\{exclusive}\1.0\0\win32")).SetValue("", Path.Combine(InstallFolder, "only.tlb"));
+        Key(Classes.Child($@"TypeLib\{exclusive}\1.0\FLAGS")).SetValue("", "0");
+
+        var result = new LeftoverScanner(ContextWithClasses(), Safety()).Scan(Target(), new LeftoverScanOptions { Mode = ScanMode.Moderate });
+
+        Assert.Null(Find(result, Classes.Child($@"TypeLib\{sharedArch}").DisplayPath));
+        Assert.Null(Find(result, Classes.Child($@"TypeLib\{sharedArch}\1.0").DisplayPath));
+        Assert.NotNull(Find(result, Classes.Child($@"TypeLib\{sharedArch}\1.0\0\win32").DisplayPath));
+        Assert.Null(Find(result, Classes.Child($@"TypeLib\{sharedArch}\1.0\0\win64").DisplayPath));
+
+        Assert.Null(Find(result, Classes.Child($@"TypeLib\{sharedVersion}").DisplayPath));
+        Assert.NotNull(Find(result, Classes.Child($@"TypeLib\{sharedVersion}\1.0").DisplayPath));
+        Assert.Null(Find(result, Classes.Child($@"TypeLib\{sharedVersion}\2.0").DisplayPath));
+
+        Assert.NotNull(Find(result, Classes.Child($@"TypeLib\{exclusive}").DisplayPath));
+    }
+
+    [Fact]
     public void Overriding_protection_never_takes_a_program_that_was_not_named()
     {
         var parent = Path.Combine(ProgramFiles, "Contoso");

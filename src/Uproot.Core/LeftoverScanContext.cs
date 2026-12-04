@@ -69,6 +69,9 @@ public sealed record LeftoverScanContext
     /// <summary>SharedDLLs keys, where Windows counts the programs using each shared file.</summary>
     public IReadOnlyList<RegistryLocation> SharedDllsKeys { get; init; } = [];
 
+    /// <summary>Optional pre-loaded SharedDLLs reference counts for tests; null reads from the registry.</summary>
+    internal IReadOnlyDictionary<string, int>? SharedDllCounts { get; init; }
+
     /// <summary>The firewall to check for rules. Null to skip it.</summary>
     public IFirewall? Firewall { get; init; }
 

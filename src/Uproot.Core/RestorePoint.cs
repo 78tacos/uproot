@@ -29,6 +29,8 @@ public static class RestorePoint
         }
         """;
 
+    internal static readonly TimeSpan DefaultTimeout = TimeSpan.FromMinutes(5);
+
     public static async Task<RestorePointOutcome> CreateAsync(string description, CancellationToken ct = default)
     {
         if (!Elevation.ElevationValidation.IsCurrentProcessElevated())
@@ -44,6 +46,7 @@ public static class RestorePoint
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
             WorkingDirectory = Environment.SystemDirectory
         };
 
@@ -57,14 +60,54 @@ public static class RestorePoint
             startInfo.ArgumentList.Add(argument);
         }
 
+        return await RunAsync(startInfo, DefaultTimeout, ct).ConfigureAwait(false);
+    }
+
+    internal static async Task<RestorePointOutcome> RunAsync(ProcessStartInfo startInfo, TimeSpan timeout, CancellationToken ct)
+    {
         try
         {
-            using var process = Process.Start(startInfo)!;
-            var output = await process.StandardOutput.ReadToEndAsync(ct).ConfigureAwait(false);
+            using var process = Process.Start(startInfo)
+                ?? throw new InvalidOperationException($"Failed to start {startInfo.FileName}.");
 
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeout.CancelAfter(TimeSpan.FromMinutes(5));
-            await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(timeout);
+
+            // Drain both pipes concurrently under the timeout token so stderr cannot fill the OS
+            // pipe buffer and deadlock the process, and a hung script is always bounded.
+            var stdoutTask = process.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+            var stderrTask = process.StandardError.ReadToEndAsync(timeoutCts.Token);
+
+            try
+            {
+                await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                TryKill(process);
+                await ObserveSilentlyAsync(stdoutTask).ConfigureAwait(false);
+                await ObserveSilentlyAsync(stderrTask).ConfigureAwait(false);
+
+                if (ct.IsCancellationRequested) throw;
+                return new RestorePointOutcome(false, $"Could not create a restore point: timed out after {timeout.TotalSeconds:0}s.");
+            }
+
+            string output;
+            string error;
+            try
+            {
+                output = await stdoutTask.ConfigureAwait(false);
+                error = await stderrTask.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                TryKill(process);
+                await ObserveSilentlyAsync(stdoutTask).ConfigureAwait(false);
+                await ObserveSilentlyAsync(stderrTask).ConfigureAwait(false);
+
+                if (ct.IsCancellationRequested) throw;
+                return new RestorePointOutcome(false, $"Could not create a restore point: timed out after {timeout.TotalSeconds:0}s.");
+            }
 
             var line = output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).LastOrDefault() ?? string.Empty;
 
@@ -77,13 +120,28 @@ public static class RestorePoint
             if (line.StartsWith("FAILED ", StringComparison.Ordinal))
                 return new RestorePointOutcome(false, "Could not create a restore point: " + line["FAILED ".Length..]);
 
-            return new RestorePointOutcome(false, "Could not create a restore point.");
+            var trimmedError = error.Trim();
+            return string.IsNullOrEmpty(trimmedError)
+                ? new RestorePointOutcome(false, "Could not create a restore point.")
+                : new RestorePointOutcome(false, "Could not create a restore point: " + trimmedError);
         }
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or OperationCanceledException)
         {
             if (ct.IsCancellationRequested) throw;
             return new RestorePointOutcome(false, $"Could not create a restore point: {ex.Message}");
         }
+    }
+
+    private static void TryKill(Process process)
+    {
+        try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+        catch { /* the process exited between the check and the kill */ }
+    }
+
+    private static async Task ObserveSilentlyAsync(Task task)
+    {
+        try { await task.ConfigureAwait(false); }
+        catch { /* already handling timeout or cancellation */ }
     }
 
     private static string Truncate(string value, int max) => value.Length <= max ? value : value[..max];

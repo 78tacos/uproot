@@ -103,6 +103,93 @@ public sealed class LeftoverScanner(LeftoverScanContext context, LeftoverSafety 
         return trimmed;
     }
 
+    internal sealed record TypeLibPlatform(string Name, string? Path);
+    internal sealed record TypeLibLocale(string Name, IReadOnlyList<TypeLibPlatform> Platforms);
+    internal sealed record TypeLibVersion(string Name, IReadOnlyList<TypeLibLocale> Locales);
+
+    /// <summary>
+    /// Chooses which registry keys under a <c>TypeLib\{GUID}</c> tree belong to the program.
+    /// Offers the entire <c>TypeLib\{GUID}</c> key only when every version, locale and platform
+    /// subkey beneath it points into the program; otherwise narrows removal to the specific
+    /// version, locale or platform (<c>win32</c>/<c>win64</c>) subkeys that belong to it.
+    /// </summary>
+    internal static IReadOnlyList<RegistryLocation> SelectTypeLibraryRemovals(
+        RegistryLocation libraryKey,
+        IReadOnlyList<TypeLibVersion> versions,
+        Func<string?, bool> pointsIntoProgram)
+    {
+        static bool IsPlatformKey(string name) =>
+            name.Equals("win32", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("win64", StringComparison.OrdinalIgnoreCase);
+
+        if (versions.Count == 0) return [];
+
+        var versionStates = new List<(TypeLibVersion Version, bool AllOurs, bool AnyOurs,
+            List<(TypeLibLocale Locale, bool AllOurs, bool AnyOurs)> Locales)>(versions.Count);
+
+        foreach (var version in versions)
+        {
+            var localeStates = new List<(TypeLibLocale Locale, bool AllOurs, bool AnyOurs)>(version.Locales.Count);
+
+            foreach (var locale in version.Locales)
+            {
+                var anyOurs = false;
+                var allOurs = locale.Platforms.Count > 0;
+
+                foreach (var platform in locale.Platforms)
+                {
+                    if (IsPlatformKey(platform.Name) && pointsIntoProgram(platform.Path))
+                        anyOurs = true;
+                    else
+                        allOurs = false;
+                }
+
+                localeStates.Add((locale, allOurs, anyOurs));
+            }
+
+            var versionAnyOurs = localeStates.Any(l => l.AnyOurs);
+            var versionAllOurs = localeStates.Count > 0 && localeStates.All(l => l.AllOurs);
+            versionStates.Add((version, versionAllOurs, versionAnyOurs, localeStates));
+        }
+
+        if (!versionStates.Any(v => v.AnyOurs)) return [];
+        if (versionStates.All(v => v.AllOurs)) return [libraryKey];
+
+        var removals = new List<RegistryLocation>();
+
+        foreach (var (version, versionAllOurs, versionAnyOurs, localeStates) in versionStates)
+        {
+            if (!versionAnyOurs) continue;
+
+            var versionKey = libraryKey.Child(version.Name);
+            if (versionAllOurs)
+            {
+                removals.Add(versionKey);
+                continue;
+            }
+
+            foreach (var (locale, localeAllOurs, localeAnyOurs) in localeStates)
+            {
+                if (!localeAnyOurs) continue;
+
+                var localeKey = versionKey.Child(locale.Name);
+                if (localeAllOurs)
+                {
+                    removals.Add(localeKey);
+                    continue;
+                }
+
+                foreach (var platform in locale.Platforms)
+                {
+                    if (IsPlatformKey(platform.Name) && pointsIntoProgram(platform.Path))
+                        removals.Add(localeKey.Child(platform.Name));
+                }
+            }
+        }
+
+        return removals;
+    }
+
     /// <summary>One scan's state, so the scanner itself stays reusable.</summary>
     private sealed class Run(
         UninstallTarget target, LeftoverScanOptions options, LeftoverScanContext context,
@@ -302,7 +389,7 @@ public sealed class LeftoverScanner(LeftoverScanContext context, LeftoverSafety 
             // Files and folders: remaining, unshared items, collapsed to the highest folder that
             // holds nothing but this product's files. A file SharedDLLs still counts for another
             // program was kept by Windows Installer on purpose, and is kept here too.
-            var sharedDlls = SharedDlls.Read();
+            var sharedDlls = context.SharedDllCounts ?? SharedDlls.Read();
             var ownUses = options.ProgramStillInstalled ? 1 : 0;
 
             var files = msi.Files.Where(f => !f.Shared && File.Exists(f.Path)).Select(f => f.Path)
@@ -561,16 +648,36 @@ public sealed class LeftoverScanner(LeftoverScanContext context, LeftoverSafety 
         {
             if (target.Analysis?.Inno is not { } log) return;
 
-            var reason = "Recorded in the program's Inno Setup log as installed by it.";
+            var sharedDlls = context.SharedDllCounts ?? SharedDlls.Read();
+            var ownUses = options.ProgramStillInstalled ? 1 : 0;
+
+            var confidence = log.ParsedRecords ? LeftoverConfidence.Certain : LeftoverConfidence.Possible;
+            var mode = log.ParsedRecords ? ScanMode.Safe : ScanMode.Moderate;
+            var reason = log.ParsedRecords
+                ? "Recorded in the program's Inno Setup log as installed by it."
+                : "Mentioned in the program's Inno Setup log, whose record types could not be decoded. Check that it belongs to the program before removing it.";
 
             foreach (var path in log.Files)
             {
                 if (target.InstallLocation is { } install && PathRules.IsWithin(path, install)) continue;
 
-                if (File.Exists(path)) AddFile(path, LeftoverConfidence.Certain, ScanMode.Safe, reason, OwnerForPath(path));
+                if (File.Exists(path))
+                {
+                    if (SharedDlls.IsInUseByOthers(sharedDlls, path, ownUses))
+                    {
+                        _sharedDllsKept++;
+                        continue;
+                    }
+
+                    AddFile(path, confidence, mode, reason, OwnerForPath(path));
+                }
                 else if (Directory.Exists(path))
-                    AddFolder(path, LeftoverConfidence.Certain, ScanMode.Safe, reason + " Removed only if empty.", OwnerForPath(path), onlyIfEmpty: true);
+                {
+                    AddFolder(path, confidence, mode, reason + " Removed only if empty.", OwnerForPath(path), onlyIfEmpty: true);
+                }
             }
+
+            if (log.RegistryKeys.Count == 0) return;
 
             // The log does not say which hive a key was in, so try the one the program was
             // registered in. Its flags are not visible either — the key may have been a place
@@ -1226,21 +1333,42 @@ public sealed class LeftoverScanner(LeftoverScanContext context, LeftoverSafety 
             foreach (var library in SubKeyNames(typeLibRoot))
             {
                 var location = typeLibRoot.Child(library);
-                var found = false;
+                var versions = new List<TypeLibVersion>();
 
-                foreach (var version in SubKeyNames(location))
+                foreach (var versionName in SubKeyNames(location))
                 {
-                    foreach (var locale in SubKeyNames(location.Child(version)))
+                    var versionKey = location.Child(versionName);
+                    var locales = new List<TypeLibLocale>();
+
+                    foreach (var localeName in SubKeyNames(versionKey))
                     {
-                        foreach (var platform in new[] { "win32", "win64" })
+                        // FLAGS and HELPDIR are version-level metadata, not locale containers.
+                        if (localeName.Equals("FLAGS", StringComparison.OrdinalIgnoreCase)
+                            || localeName.Equals("HELPDIR", StringComparison.OrdinalIgnoreCase))
                         {
-                            using var key = location.Child(version).Child(locale).Child(platform).Open();
-                            if (PointsIntoProgram(key?.GetValue(null) as string)) found = true;
+                            continue;
                         }
+
+                        var localeKey = versionKey.Child(localeName);
+                        var platforms = new List<TypeLibPlatform>();
+
+                        foreach (var platformName in SubKeyNames(localeKey))
+                        {
+                            using var key = localeKey.Child(platformName).Open();
+                            platforms.Add(new TypeLibPlatform(platformName, key?.GetValue(null) as string));
+                        }
+
+                        locales.Add(new TypeLibLocale(localeName, platforms));
                     }
+
+                    versions.Add(new TypeLibVersion(versionName, locales));
                 }
 
-                if (found) AddKey(location, LeftoverConfidence.Certain, ScanMode.Moderate, "A type library registered from the program's folder.", owner);
+                foreach (var removal in SelectTypeLibraryRemovals(location, versions, PointsIntoProgram))
+                {
+                    AddKey(removal, LeftoverConfidence.Certain, ScanMode.Moderate,
+                        "A type library registered from the program's folder.", owner);
+                }
             }
         }
 
