@@ -823,7 +823,7 @@ public sealed class UninstallSessionViewModel : ObservableObject
                 break;
 
             case LeftoverKind.File when File.Exists(item.Path):
-                Open("explorer.exe", $"/select,\"{item.Path}\"");
+                RevealFile(item.Path);
                 break;
 
             case LeftoverKind.RegistryKey or LeftoverKind.RegistryValue or LeftoverKind.PathEntry when item.RegistryKey is { } key:
@@ -844,13 +844,49 @@ public sealed class UninstallSessionViewModel : ObservableObject
         }
     }
 
+    private void RevealFile(string filePath)
+    {
+        if (TryOpenFolderAndSelectItem(filePath)) return;
+        if (Path.GetDirectoryName(filePath) is { Length: > 0 } dir && Directory.Exists(dir))
+            Open("explorer.exe", dir);
+    }
+
+    private static bool TryOpenFolderAndSelectItem(string path)
+    {
+        var pidl = IntPtr.Zero;
+        try
+        {
+            if (SHParseDisplayName(path, IntPtr.Zero, out pidl, 0, out _) != 0 || pidl == IntPtr.Zero)
+                return false;
+            return SHOpenFolderAndSelectItems(pidl, 0, IntPtr.Zero, 0) == 0;
+        }
+        finally
+        {
+            if (pidl != IntPtr.Zero) ILFree(pidl);
+        }
+    }
+
+    [System.Runtime.InteropServices.DllImport("shell32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern int SHParseDisplayName(string pszName, IntPtr pbc, out IntPtr ppidl, uint sfgaoIn, out uint psfgaoOut);
+
+    [System.Runtime.InteropServices.DllImport("shell32.dll")]
+    private static extern int SHOpenFolderAndSelectItems(IntPtr pidlFolder, uint cidl, IntPtr apidl, uint dwFlags);
+
+    [System.Runtime.InteropServices.DllImport("shell32.dll")]
+    private static extern void ILFree(IntPtr pidl);
+
+    internal static ProcessStartInfo BuildOpenStartInfo(string file, string? argument)
+    {
+        var startInfo = new ProcessStartInfo(file) { UseShellExecute = true };
+        if (argument is not null) startInfo.ArgumentList.Add(argument);
+        return startInfo;
+    }
+
     private void Open(string file, string? argument)
     {
         try
         {
-            var startInfo = new ProcessStartInfo(file) { UseShellExecute = true };
-            if (argument is not null) startInfo.Arguments = argument;
-            Process.Start(startInfo);
+            Process.Start(BuildOpenStartInfo(file, argument));
         }
         catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
         {
