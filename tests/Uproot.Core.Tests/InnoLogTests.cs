@@ -173,6 +173,60 @@ public sealed class InnoLogTests : IDisposable
     }
 
     [Fact]
+    public void Binary_inno_log_excludes_uninstall_delete_patterns_even_without_wildcards()
+    {
+        const int utDeleteDirOrFilesExtra = 0x01;
+        const int utDeleteDirOrFilesIsDir = 0x02;
+        const int utDeleteDirOrFilesDeleteFiles = 0x04;
+        const int utDeleteDirOrFilesDeleteSubdirsAlso = 0x08;
+        const int utDeleteDirOrFilesIs64Bit = 0x20;
+
+        var setupDir = Path.Combine(ExternalFolder, "CreatedBySetup");
+        var setupDir64 = Path.Combine(ExternalFolder, "CreatedBySetup64");
+        var deleteFileTarget = Path.Combine(ExternalFolder, "user-note.txt");
+        var deleteTreeTarget = Path.Combine(ExternalFolder, "UserCache");
+        var deleteDirIfEmptyTarget = Path.Combine(ExternalFolder, "SharedEmpty");
+        var deleteWithoutIsDir = Path.Combine(ExternalFolder, "plain-pattern.log");
+
+        Directory.CreateDirectory(setupDir);
+        Directory.CreateDirectory(setupDir64);
+        File.WriteAllText(deleteFileTarget, "keep");
+        Directory.CreateDirectory(deleteTreeTarget);
+        Directory.CreateDirectory(deleteDirIfEmptyTarget);
+        File.WriteAllText(deleteWithoutIsDir, "keep");
+
+        var records = new[]
+        {
+            BuildRecord(UtDeleteDirOrFiles, utDeleteDirOrFilesIsDir, EncodeUnicodeStrings(setupDir)),
+            BuildRecord(UtDeleteDirOrFiles, utDeleteDirOrFilesIsDir | utDeleteDirOrFilesIs64Bit, EncodeUnicodeStrings(setupDir64)),
+            BuildRecord(UtDeleteDirOrFiles, utDeleteDirOrFilesExtra | utDeleteDirOrFilesDeleteFiles, EncodeUnicodeStrings(deleteFileTarget)),
+            BuildRecord(UtDeleteDirOrFiles, utDeleteDirOrFilesExtra | utDeleteDirOrFilesDeleteFiles | utDeleteDirOrFilesDeleteSubdirsAlso, EncodeUnicodeStrings(deleteTreeTarget)),
+            BuildRecord(UtDeleteDirOrFiles, utDeleteDirOrFilesExtra | utDeleteDirOrFilesIsDir, EncodeUnicodeStrings(deleteDirIfEmptyTarget)),
+            BuildRecord(UtDeleteDirOrFiles, utDeleteDirOrFilesDeleteFiles, EncodeUnicodeStrings(deleteWithoutIsDir))
+        };
+
+        var bytes = BuildBinaryLog("Inno Setup Uninstall Log (b) 64-bit", "{CONTOSO-APP}", "Contoso Widget", records);
+        var log = InnoSetupLog.Parse(bytes);
+
+        Assert.NotNull(log);
+        Assert.True(log.ParsedRecords);
+        Assert.Contains(setupDir, log.Files);
+        Assert.Contains(setupDir64, log.Files);
+        Assert.DoesNotContain(deleteFileTarget, log.Files);
+        Assert.DoesNotContain(deleteTreeTarget, log.Files);
+        Assert.DoesNotContain(deleteDirIfEmptyTarget, log.Files);
+        Assert.DoesNotContain(deleteWithoutIsDir, log.Files);
+
+        var scan = ScanInno(log, ScanMode.Safe);
+        Assert.Contains(scan.Items, i => PathRules.SamePath(i.Path, setupDir));
+        Assert.Contains(scan.Items, i => PathRules.SamePath(i.Path, setupDir64));
+        Assert.DoesNotContain(scan.Items, i => PathRules.SamePath(i.Path, deleteFileTarget));
+        Assert.DoesNotContain(scan.Items, i => PathRules.SamePath(i.Path, deleteTreeTarget));
+        Assert.DoesNotContain(scan.Items, i => PathRules.SamePath(i.Path, deleteDirIfEmptyTarget));
+        Assert.DoesNotContain(scan.Items, i => PathRules.SamePath(i.Path, deleteWithoutIsDir));
+    }
+
+    [Fact]
     public void Unframed_or_corrupt_inno_log_falls_back_to_regex_with_ParsedRecords_false()
     {
         var header = new byte[448];
