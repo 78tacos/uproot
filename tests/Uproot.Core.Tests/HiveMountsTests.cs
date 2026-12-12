@@ -163,4 +163,122 @@ public sealed class HiveMountsTests
 
         Assert.False(privilegeCalled);
     }
+
+    [Fact]
+    public void Dispose_retains_hives_when_privilege_reenable_fails_and_retries_on_next_dispose()
+    {
+        var canEnablePrivileges = true;
+        var tokenHasPrivileges = true;
+        var loadedHives = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Uproot_S-1-5-21-1004" };
+        var unloadAttempts = 0;
+        var delays = 0;
+
+        var mounts = new UserProfiles.HiveMounts(
+            isElevated: () => true,
+            enablePrivilege: _ =>
+            {
+                if (!canEnablePrivileges) return false;
+                tokenHasPrivileges = true;
+                return true;
+            },
+            loadKey: (_, _) => 0,
+            unloadKey: subKey =>
+            {
+                unloadAttempts++;
+                if (!tokenHasPrivileges) return ErrorPrivilegeNotHeld;
+                loadedHives.Remove(subKey);
+                return 0;
+            },
+            isLoaded: loadedHives.Contains,
+            retryDelay: () => delays++);
+
+        mounts.Adopt("Uproot_S-1-5-21-1004");
+        Assert.Equal(["Uproot_S-1-5-21-1004"], mounts.Loaded);
+
+        // Simulate privileges being lost and re-enable failing during the first Dispose().
+        canEnablePrivileges = false;
+        tokenHasPrivileges = false;
+        mounts.Dispose();
+
+        Assert.Equal(1, unloadAttempts);
+        Assert.Equal(0, delays);
+        Assert.Contains("Uproot_S-1-5-21-1004", loadedHives);
+        Assert.Equal(["Uproot_S-1-5-21-1004"], mounts.Loaded);
+
+        // Once privileges can be enabled again, a subsequent Dispose() unloads the retained hive.
+        canEnablePrivileges = true;
+        mounts.Dispose();
+
+        Assert.Equal(2, unloadAttempts);
+        Assert.Empty(loadedHives);
+        Assert.Empty(mounts.Loaded);
+    }
+
+    [Fact]
+    public void Dispose_still_unloads_when_reenable_fails_if_token_already_holds_privileges()
+    {
+        var canEnablePrivileges = true;
+        var loadedHives = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Uproot_S-1-5-21-1005" };
+        var unloadAttempts = 0;
+
+        var mounts = new UserProfiles.HiveMounts(
+            isElevated: () => true,
+            enablePrivilege: _ => canEnablePrivileges,
+            loadKey: (_, _) => 0,
+            unloadKey: subKey =>
+            {
+                unloadAttempts++;
+                loadedHives.Remove(subKey);
+                return 0;
+            },
+            isLoaded: loadedHives.Contains,
+            retryDelay: () => { });
+
+        mounts.Adopt("Uproot_S-1-5-21-1005");
+        canEnablePrivileges = false;
+
+        mounts.Dispose();
+
+        Assert.Equal(1, unloadAttempts);
+        Assert.Empty(loadedHives);
+        Assert.Empty(mounts.Loaded);
+    }
+
+    [Fact]
+    public void Dispose_retains_hive_if_all_unload_retries_fail_and_unloads_on_later_dispose()
+    {
+        var loadedHives = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Uproot_S-1-5-21-1006" };
+        var handleOpen = true;
+        var unloadAttempts = 0;
+        var delays = 0;
+
+        var mounts = new UserProfiles.HiveMounts(
+            isElevated: () => true,
+            enablePrivilege: _ => true,
+            loadKey: (_, _) => 0,
+            unloadKey: subKey =>
+            {
+                unloadAttempts++;
+                if (handleOpen) return 5; // ERROR_ACCESS_DENIED
+                loadedHives.Remove(subKey);
+                return 0;
+            },
+            isLoaded: loadedHives.Contains,
+            retryDelay: () => delays++);
+
+        mounts.Adopt("Uproot_S-1-5-21-1006");
+
+        mounts.Dispose();
+
+        Assert.Equal(5, unloadAttempts);
+        Assert.Equal(4, delays);
+        Assert.Equal(["Uproot_S-1-5-21-1006"], mounts.Loaded);
+
+        handleOpen = false;
+        mounts.Dispose();
+
+        Assert.Equal(6, unloadAttempts);
+        Assert.Empty(loadedHives);
+        Assert.Empty(mounts.Loaded);
+    }
 }

@@ -40,6 +40,12 @@ public sealed partial record InnoSetupLog
     // Inno Setup utDeleteFile ExtraData flag: file already existed before this install ran.
     private const int UtDeleteFileExistedBeforeInstall = 0x01;
 
+    // Inno Setup utDeleteDirOrFiles ExtraData flags (Setup.UninstallLog.pas).
+    private const int UtDeleteDirOrFilesExtra = 0x01;
+    private const int UtDeleteDirOrFilesIsDir = 0x02;
+    private const int UtDeleteDirOrFilesDeleteFiles = 0x04;
+    private const int UtDeleteDirOrFilesDeleteSubdirsAlso = 0x08;
+
     public string? AppId { get; init; }
     public string? AppName { get; init; }
     public bool Is64Bit { get; init; }
@@ -212,6 +218,15 @@ public sealed partial record InnoSetupLog
                     break;
 
                 case UtDeleteDirOrFiles:
+                    // Only directories created by Setup set IsDir without Extra or delete-pattern flags;
+                    // [UninstallDelete] rules carry Extra and/or omit IsDir.
+                    if ((extraData & UtDeleteDirOrFilesIsDir) == 0 ||
+                        (extraData & (UtDeleteDirOrFilesExtra | UtDeleteDirOrFilesDeleteFiles | UtDeleteDirOrFilesDeleteSubdirsAlso)) != 0)
+                        break;
+                    if (!TryReadFirstString(data, out var dirPath)) return false;
+                    AddCandidatePath(parsedFiles, dirPath);
+                    break;
+
                 case UtDeleteGroupOrItem:
                     if (!TryReadFirstString(data, out var path)) return false;
                     AddCandidatePath(parsedFiles, path);

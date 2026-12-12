@@ -362,23 +362,33 @@ public static class UserProfiles
             if (_loaded.Count == 0) return;
 
             // Re-assert both privileges before unloading in case any adopted or previously loaded
-            // hive needs them enabled in the current process token.
-            if (EnableHivePrivileges())
+            // hive needs them enabled in the current process token. Even if re-asserting fails,
+            // attempt once in case the token already holds the privileges, and keep any hive that
+            // stays loaded so a later Dispose() can retry.
+            var privilegesEnabled = EnableHivePrivileges();
+            var maxAttempts = privilegesEnabled ? 5 : 1;
+
+            for (var i = _loaded.Count - 1; i >= 0; i--)
             {
-                foreach (var mountName in _loaded)
+                var mountName = _loaded[i];
+                var unloaded = !_isLoaded(mountName);
+
+                // Handles into the hive must all be closed before it will unload. Finalisers are
+                // what release any a caller forgot, so give them a chance before retrying.
+                for (var attempt = 0; !unloaded && attempt < maxAttempts; attempt++)
                 {
-                    // Handles into the hive must all be closed before it will unload. Finalisers are
-                    // what release any a caller forgot, so give them a chance before retrying.
-                    for (var attempt = 0; attempt < 5 && _isLoaded(mountName); attempt++)
+                    if (_unloadKey(mountName) == 0 || !_isLoaded(mountName))
                     {
-                        if (_unloadKey(mountName) == 0) break;
-
-                        _retryDelay();
+                        unloaded = true;
+                        break;
                     }
-                }
-            }
 
-            _loaded.Clear();
+                    if (attempt + 1 < maxAttempts) _retryDelay();
+                    unloaded = !_isLoaded(mountName);
+                }
+
+                if (unloaded) _loaded.RemoveAt(i);
+            }
         }
 
         private static void DefaultRetryDelay()
