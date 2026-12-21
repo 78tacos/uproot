@@ -73,16 +73,43 @@ public static class RemovalHistory
     {
         try
         {
-            var file = System.IO.Path.Combine(folder, RemovalBackup.ManifestName);
-            if (!File.Exists(file)) return null;
+            var fullFolder = System.IO.Path.GetFullPath(folder);
+            if (!Directory.Exists(fullFolder) || IsReparsePoint(fullFolder)) return null;
+
+            var file = System.IO.Path.Combine(fullFolder, RemovalBackup.ManifestName);
+            if (!File.Exists(file) || IsReparsePoint(file)) return null;
 
             var manifest = JsonSerializer.Deserialize<RemovalManifest>(File.ReadAllText(file), Json);
-            return manifest is null ? null : new RemovalRecord(folder, manifest);
+            return manifest is null ? null : new RemovalRecord(fullFolder, manifest);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
             return null;
         }
+    }
+
+    internal static bool IsReparsePoint(string path) =>
+        File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint);
+
+    internal static bool HasReparsePointAlong(string root, string target)
+    {
+        var fullRoot = System.IO.Path.TrimEndingDirectorySeparator(System.IO.Path.GetFullPath(root));
+        var fullTarget = System.IO.Path.GetFullPath(target);
+        if (IsReparsePoint(fullRoot)) return true;
+
+        var prefix = fullRoot + System.IO.Path.DirectorySeparatorChar;
+        var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (!fullTarget.StartsWith(prefix, cmp)) return true;
+
+        var current = fullRoot;
+        var relative = fullTarget[prefix.Length..];
+        foreach (var segment in relative.Split([System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries))
+        {
+            current = System.IO.Path.Combine(current, segment);
+            if (IsReparsePoint(current)) return true;
+        }
+
+        return false;
     }
 
     /// <summary>A record by folder name, "latest", or a unique prefix of the name.</summary>
@@ -295,14 +322,25 @@ public sealed class RemovalRestorer(LeftoverSafety safety, IFirewall? firewall =
         }
     }
 
-    /// <summary>The backup file for an item, which must be inside its backup folder.</summary>
-    private static string? BackupFile(RemovalRecord record, ManifestItem item)
+    /// <summary>The backup file for an item, which must be inside its backup folder without traversing links.</summary>
+    internal static string? BackupFile(RemovalRecord record, ManifestItem item)
     {
         if (item.Backup is null) return null;
 
-        var folder = Path.GetFullPath(record.Folder).TrimEnd('\\') + @"\";
-        var file = Path.GetFullPath(Path.Combine(folder, item.Backup));
-        return file.StartsWith(folder, StringComparison.OrdinalIgnoreCase) && File.Exists(file) ? file : null;
+        var fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(record.Folder));
+        var prefix = fullRoot + Path.DirectorySeparatorChar;
+        var file = Path.GetFullPath(Path.Combine(prefix, item.Backup));
+        var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (!file.StartsWith(prefix, cmp) || !File.Exists(file)) return null;
+
+        try
+        {
+            return RemovalHistory.HasReparsePointAlong(fullRoot, file) ? null : file;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
     }
 
     // ---- Files ---------------------------------------------------------------

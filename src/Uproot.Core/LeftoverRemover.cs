@@ -269,7 +269,8 @@ public sealed class LeftoverRemover(LeftoverSafety safety, IFirewall? firewall =
             if (isFolder) Directory.Delete(item.Path, recursive: true);
             else
             {
-                File.SetAttributes(item.Path, FileAttributes.Normal);
+                if (!File.GetAttributes(item.Path).HasFlag(FileAttributes.ReparsePoint))
+                    File.SetAttributes(item.Path, FileAttributes.Normal);
                 File.Delete(item.Path);
             }
 
@@ -433,12 +434,22 @@ public sealed class LeftoverRemover(LeftoverSafety safety, IFirewall? firewall =
         ScheduledTaskReader.ReadAll()
             .FirstOrDefault(t => t.Path.Equals(taskPath, StringComparison.OrdinalIgnoreCase))?.Commands ?? [];
 
+    internal static bool IsValidServiceName(string? name) =>
+        !string.IsNullOrWhiteSpace(name)
+        && name[0] != '-'
+        && !name.Contains('\\')
+        && !name.Contains('/')
+        && !name.Any(char.IsControl);
+
     private static RemovalOutcome RemoveService(LeftoverItem item, RemovalBackup backup)
     {
         var name = item.Path;
-        var location = ServiceKey(name);
+        if (!IsValidServiceName(name))
+            return new RemovalOutcome(item, RemovalStatus.Refused, "Not a valid service name.");
 
+        var location = ServiceKey(name);
         if (!location.Exists()) return new RemovalOutcome(item, RemovalStatus.Skipped, "Already gone.");
+        if (RegistryLinks.HasLink(location, includeSubtree: true)) return LinkRefused(item);
         if (backup.ExportKey(location) is not { } file) return CouldNotBackUp(item);
 
         var sc = Path.Combine(Environment.SystemDirectory, "sc.exe");
