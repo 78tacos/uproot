@@ -416,4 +416,63 @@ public class RemovalFeatureTests
         Assert.Null(RemovalHistory.Find(records, "2026-09-23"));
         Assert.Null(RemovalHistory.Find(records, "nothing"));
     }
+
+    [Theory]
+    [InlineData("MyService", true)]
+    [InlineData("Contoso-Agent_1.0", true)]
+    [InlineData("", false)]
+    [InlineData("   ", false)]
+    [InlineData("-delete", false)]
+    [InlineData("foo\\bar", false)]
+    [InlineData("foo/bar", false)]
+    [InlineData("foo\nbar", false)]
+    [InlineData("foo\0bar", false)]
+    public void Service_name_validation_rejects_traversal_flags_and_control_chars(string name, bool valid)
+    {
+        Assert.Equal(valid, LeftoverRemover.IsValidServiceName(name));
+    }
+
+    [Fact]
+    public void Removal_history_and_backup_file_reject_symlinks()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), "uproot-symlink-test-" + Guid.NewGuid().ToString("N"));
+        var backupDir = Path.Combine(tempRoot, "backup");
+        var outsideFile = Path.Combine(tempRoot, "outside.json");
+        var outsideReg = Path.Combine(tempRoot, "outside.reg");
+        Directory.CreateDirectory(backupDir);
+        File.WriteAllText(outsideFile, """{"format":2,"program":"Test","items":[]}""");
+        File.WriteAllText(outsideReg, "Windows Registry Editor Version 5.00");
+
+        try
+        {
+            var manifestLink = Path.Combine(backupDir, RemovalBackup.ManifestName);
+            File.CreateSymbolicLink(manifestLink, outsideFile);
+            Assert.Null(RemovalHistory.Read(backupDir));
+
+            File.Delete(manifestLink);
+            File.WriteAllText(manifestLink, """{"format":2,"program":"Test","items":[]}""");
+            var record = RemovalHistory.Read(backupDir);
+            Assert.NotNull(record);
+
+            var regLink = Path.Combine(backupDir, "001 test.reg");
+            File.CreateSymbolicLink(regLink, outsideReg);
+            var item = new ManifestItem
+            {
+                Kind = LeftoverKind.RegistryKey.ToString(),
+                Path = "Test",
+                Status = RemovalStatus.Removed.ToString(),
+                Backup = "001 test.reg"
+            };
+            Assert.Null(RemovalRestorer.BackupFile(record, item));
+
+            var realReg = Path.Combine(backupDir, "002 real.reg");
+            File.WriteAllText(realReg, "Windows Registry Editor Version 5.00");
+            var realItem = item with { Backup = "002 real.reg" };
+            Assert.Equal(realReg, RemovalRestorer.BackupFile(record, realItem));
+        }
+        finally
+        {
+            Directory.Delete(tempRoot, recursive: true);
+        }
+    }
 }
